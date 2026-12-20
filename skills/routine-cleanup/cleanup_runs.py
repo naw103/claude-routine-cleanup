@@ -39,7 +39,7 @@ import json
 import os
 import sys
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 BATCH_SIZE = 25  # delete_session's per-call limit
 DEFAULT_LIVE_WINDOW_MIN = 15

@@ -1,8 +1,8 @@
 {
   "name": "routine-cleanup",
   "displayName": "Routine Cleanup",
-  "version": "1.2.0",
-  "description": "Bulk-delete old runs of a Claude Code scheduled task (routine) in the Claude desktop app, keeping the newest N and every run you replied in.",
+  "version": "1.2.1",
+  "description": "Bulk-delete old runs of a Claude Code scheduled task (routine) in the Claude desktop app, keeping the newest N runs or the last N days, and every run you replied in. Saved limits, a sweep of all routines, a daily reminder, and an opt-in trash mode with no approval cards.",
   "author": {
     "name": "Nick Woodhead",
     "url": "https://github.com/naw103"

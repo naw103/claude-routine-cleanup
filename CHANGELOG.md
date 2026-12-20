@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 (2026-12-20)
+
+- Plugin description mentions keeping the last N days, saved limits, the sweep, the reminder and trash mode.
+
 ## 1.2.0 (2026-12-16)
 
 - Saved keep limits: `--routine ID --keep N --save-policy` remembers a routine's limit in `~/.claude/routine-cleanup.json`; `--forget-policy` drops it. The routine list shows saved limits.

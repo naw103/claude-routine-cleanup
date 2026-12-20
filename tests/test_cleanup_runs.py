@@ -463,61 +463,201 @@ class TrashTests(Sandbox):
     def transcript(self, n):
         return os.path.join(self.projects, "cli-%04d.jsonl" % n)
 
+    def trash_root(self):
+        return os.path.join(self.claude, "routine-cleanup-trash")
+
     def trash_dirs(self):
-        root = os.path.join(self.claude, "routine-cleanup-trash")
-        return sorted(os.listdir(root)) if os.path.isdir(root) else []
+        return sorted(os.listdir(self.trash_root())) if os.path.isdir(self.trash_root()) else []
+
+    def manifest(self, batch):
+        return json.load(open(os.path.join(self.trash_root(), batch, "manifest.json")))
+
+    def approve(self, *plan):
+        path = os.path.join(self.tmp, "approved-%d.json" % len(os.listdir(self.tmp)))
+        self.text(*(plan + ("--ids-file", path)))
+        return path
+
+    def trash(self, *plan, approved=None):
+        approved = approved or self.approve(*plan)
+        return self.text(*(plan + ("--trash", "--approved", approved)))
+
+    PLAN = ("--routine", "nightly", "--keep", "0")
+
+    def test_needs_an_approved_plan(self):
+        self.archived(age_days=40)
+        code, out = self.text(*(self.PLAN + ("--trash",)))
+        self.assertEqual(code, 2)
+        self.assertIn("--approved", out)
+        empty = os.path.join(self.tmp, "empty.json")
+        json.dump({"batches": []}, open(empty, "w"))
+        code, out = self.text(*(self.PLAN + ("--trash", "--approved", empty)))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.trash_dirs(), [])
 
     def test_to_archive_lists_unarchived(self):
         a = self.run_(age_days=50)
         b = self.archived(age_days=40)
-        code, out = self.text("--routine", "nightly", "--keep", "0", "--to-archive")
+        approved = self.approve(*self.PLAN)
+        code, out = self.text(*(self.PLAN + ("--to-archive", "--approved", approved)))
         self.assertIn(a, out)
         self.assertNotIn(b, out)
 
     def test_trash_moves_only_archived_runs(self):
         a = self.run_(age_days=50)
         b = self.archived(age_days=40)
-        code, out = self.text("--routine", "nightly", "--keep", "0", "--trash")
+        code, out = self.trash(*self.PLAN)
         self.assertEqual(code, 0)
         self.assertTrue(os.path.exists(self.record_path(a)))
         self.assertFalse(os.path.exists(self.record_path(b)))
         self.assertFalse(os.path.exists(self.transcript(2)))
-        self.assertIn("Not moved, not archived yet (1)", out)
+        self.assertIn("not archived", out)
         self.assertIn("quit the Claude app", out)
         [batch] = self.trash_dirs()
-        man = json.load(open(os.path.join(self.claude, "routine-cleanup-trash", batch, "manifest.json")))
-        self.assertEqual([r["sessionId"] for r in man["runs"]], [b])
+        self.assertEqual([r["sessionId"] for r in self.manifest(batch)["runs"]], [b])
+
+    def test_runs_added_after_approval_are_left_alone(self):
+        b = self.archived(age_days=40)
+        approved = self.approve(*self.PLAN)
+        c = self.archived(age_days=39)  # a run that appeared after the user said yes
+        code, out = self.trash(*self.PLAN, approved=approved)
+        self.assertFalse(os.path.exists(self.record_path(b)))
+        self.assertTrue(os.path.exists(self.record_path(c)))
+        self.assertIn("1 run the plan now selects was not approved", out)
+
+    def test_pinned_and_recently_opened_runs_are_refused(self):
+        p = self.archived(age_days=40, isStarred=True)
+        f = self.archived(age_days=40, lastFocusedAt=NOW - 60000)
+        code, out = self.trash(*self.PLAN)
+        self.assertTrue(os.path.exists(self.record_path(p)))
+        self.assertTrue(os.path.exists(self.record_path(f)))
+        self.assertIn("pinned", out)
+        self.assertIn("opened or active", out)
+
+    def test_record_that_cannot_move_keeps_the_whole_run(self):
+        b = self.archived(age_days=40)
+        real = cr.shutil.move if hasattr(cr, "shutil") else None
+        import shutil
+        orig = shutil.move
+
+        def flaky(src, dest):
+            if src.endswith(b + ".json"):
+                raise OSError("permission denied")
+            return orig(src, dest)
+        shutil.move = flaky
+        try:
+            code, out = self.trash(*self.PLAN)
+        finally:
+            shutil.move = orig
+        self.assertTrue(os.path.exists(self.record_path(b)))
+        self.assertTrue(os.path.exists(self.transcript(1)))  # transcript not moved either
+        self.assertIn("Moved 0 runs", out)
+        self.assertIn("could not be moved", out)
+        self.assertEqual(self.trash_dirs(), [])
+
+    def test_later_file_failure_is_reported_and_restorable(self):
+        b = self.archived(age_days=40)
+        import shutil
+        orig = shutil.move
+
+        def flaky(src, dest):
+            if src.endswith(".jsonl"):
+                raise OSError("disk full")
+            return orig(src, dest)
+        shutil.move = flaky
+        try:
+            code, out = self.trash(*self.PLAN)
+        finally:
+            shutil.move = orig
+        self.assertIn("some files stayed behind", out)
+        [batch] = self.trash_dirs()
+        self.assertEqual(self.manifest(batch)["runs"][0]["failed"][0]["error"], "disk full")
+        code, out = self.text("--restore", b)
+        self.assertTrue(os.path.exists(self.record_path(b)))
+
+    def test_interrupted_move_is_still_listed(self):
+        b = self.archived(age_days=40)
+        import shutil
+        orig = shutil.move
+        calls = []
+
+        def crash(src, dest):
+            calls.append(src)
+            if len(calls) == 2:
+                raise KeyboardInterrupt  # killed between the record and the transcript
+            return orig(src, dest)
+        shutil.move = crash
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.trash(*self.PLAN)
+        finally:
+            shutil.move = orig
+        code, out = self.text("--list-trash")
+        self.assertIn(b, out)
+        code, out = self.text("--restore", b)
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(self.record_path(b)))
 
     def test_returned_run_is_selected_again_even_when_unverifiable_is_protected(self):
         b = self.archived(age_days=40)
         rec = json.load(open(self.record_path(b)))
-        self.text("--routine", "nightly", "--keep", "0", "--trash")
-        # The app writes the record back (someone opened the run before restarting).
-        rec["transcriptUnavailable"] = True
+        self.trash(*self.PLAN)
+        rec["transcriptUnavailable"] = True  # the app writes the record back
         json.dump(rec, open(self.record_path(b), "w"))
-        code, p = self.plan("--routine", "nightly", "--keep", "0", "--exclude-unverifiable")
+        code, p = self.plan(*(self.PLAN + ("--exclude-unverifiable",)))
         self.assertEqual(p["selected"]["batches"], [[b]])
-        code, out = self.text("--routine", "nightly", "--keep", "0", "--trash")
+        code, out = self.trash(*self.PLAN)
         self.assertFalse(os.path.exists(self.record_path(b)))
         self.assertEqual(len(self.trash_dirs()), 2)
 
-    def test_restore_puts_files_back_and_original_record_wins(self):
+    def test_returned_run_with_a_new_human_reply_is_protected(self):
+        b = self.archived(age_days=40)
+        rec = json.load(open(self.record_path(b)))
+        self.trash(*self.PLAN)
+        json.dump(rec, open(self.record_path(b), "w"))
+        with open(self.transcript(1), "w") as fh:  # a transcript with a reply exists again
+            fh.write(json.dumps(user(KICKOFF)) + "\n" + json.dumps(user("keep this one")) + "\n")
+        code, p = self.plan(*self.PLAN)
+        self.assertEqual(p["selected"]["batches"], [])
+        self.assertEqual(len(p["buckets"]["engaged"]["runs"]), 1)
+
+    def test_restore_twice_trashed_run_keeps_the_original_record(self):
         b = self.archived(age_days=40)
         original = open(self.record_path(b)).read()
-        self.text("--routine", "nightly", "--keep", "0", "--trash")
-        with open(self.record_path(b), "w") as fh:
-            fh.write('{"sessionId": "%s", "transcriptUnavailable": true}' % b)
-        code, out = self.text("--restore", b[:8] + b[8:])
+        self.trash(*self.PLAN)
+        with open(self.record_path(b), "w") as fh:  # written back, then trashed again
+            fh.write(json.dumps({"sessionId": b, "scheduledTaskId": "nightly", "isArchived": True,
+                                 "createdAt": NOW - 40 * DAY, "transcriptUnavailable": True}))
+        self.trash(*self.PLAN)
+        self.assertEqual(len(self.trash_dirs()), 2)
+        code, out = self.text("--restore", b)
         self.assertEqual(code, 0)
         self.assertEqual(open(self.record_path(b)).read(), original)
         self.assertTrue(os.path.exists(self.transcript(1)))
         self.assertEqual(self.trash_dirs(), [])
+        code, out = self.text("--restore", b)  # nothing left to overwrite it with
+        self.assertEqual(code, 1)
+        self.assertEqual(open(self.record_path(b)).read(), original)
+
+    def test_restore_refuses_ambiguous_prefix_and_leaves_other_files(self):
+        a = self.archived(age_days=41)
+        b = self.archived(age_days=40)
+        self.trash(*self.PLAN)
+        code, out = self.text("--restore", "local_000")
+        self.assertEqual(code, 2)
+        self.assertIn("several runs", out)
+        os.makedirs(os.path.dirname(self.transcript(1)), exist_ok=True)
+        with open(self.transcript(1), "w") as fh:
+            fh.write("something new\n")
+        code, out = self.text("--restore", a)
+        self.assertEqual(code, 1)
+        self.assertEqual(open(self.transcript(1)).read(), "something new\n")
+        self.assertIn("Partly restored", out)
 
     def test_empty_trash_after_configured_days(self):
         self.archived(age_days=40)
-        self.text("--routine", "nightly", "--keep", "0", "--trash")
+        self.trash(*self.PLAN)
         [batch] = self.trash_dirs()
-        mpath = os.path.join(self.claude, "routine-cleanup-trash", batch, "manifest.json")
+        mpath = os.path.join(self.trash_root(), batch, "manifest.json")
         man = json.load(open(mpath))
         man["trashed_at"] -= 5 * DAY
         json.dump(man, open(mpath, "w"))
@@ -529,20 +669,19 @@ class TrashTests(Sandbox):
         self.assertIn("1 run older than 3 days", out)
         self.assertEqual(self.trash_dirs(), [])
 
-    def test_list_trash_and_needs_a_plan(self):
+    def test_list_trash_shows_session_ids(self):
         code, out = self.text("--list-trash")
         self.assertIn("empty", out)
-        code, _ = self.text("--trash")
-        self.assertEqual(code, 2)
-        self.archived(age_days=40)
-        self.text("--routine", "nightly", "--keep", "0", "--trash")
+        b = self.archived(age_days=40)
+        self.trash(*self.PLAN)
         code, out = self.text("--list-trash")
         self.assertIn("1 runs", out)
+        self.assertIn(b, out)
 
     def test_trash_with_saved_policies(self):
         b = self.archived(task="a", age_days=40)
         self.text("--routine", "a", "--keep", "0", "--save-policy")
-        code, out = self.text("--all", "--trash")
+        code, out = self.trash("--all")
         self.assertEqual(code, 0)
         self.assertFalse(os.path.exists(self.record_path(b)))
 
@@ -561,6 +700,49 @@ class RemindIntervalTests(HookTests):
         cfg["remind_every_hours"] = 2
         json.dump(cfg, open(os.path.join(self.claude, "routine-cleanup.json"), "w"))
         self.assertIn("reminder", self.hook())
+
+    def test_policy_change_invalidates_the_count(self):
+        self.backlog()
+        self.text("--all", "--refresh-cache")
+        self.text("--routine", "nightly", "--keep", "100", "--save-policy")
+        self.assertEqual(self.hook(), "")  # stale count discarded: recount, no reminder
+        self.assertEqual(self.spawned, 1)
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("sh"), "the hook command is a POSIX shell line")
+class HookCommandTests(Sandbox):
+    """Runs the exact command from hooks/hooks.json, not a mock."""
+
+    def run_hook(self):
+        import subprocess
+        root = os.path.join(HERE, "..")
+        with open(os.path.join(root, "hooks", "hooks.json")) as fh:
+            cmd = json.load(fh)["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        env = dict(os.environ, CLAUDE_PLUGIN_ROOT=os.path.abspath(root))
+        return subprocess.run(["sh", "-c", cmd], input='{"prompt": "hi"}', env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_silent_without_policies_and_gated_after_a_run(self):
+        stamp = os.path.join(self.claude, "routine-cleanup-hook.stamp")
+        r = self.run_hook()
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertFalse(os.path.exists(stamp))  # no saved limit: Python never ran
+        with open(os.path.join(self.claude, "routine-cleanup.json"), "w") as fh:
+            json.dump({"routines": {"nightly": {"keep": 1}}}, fh)
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(os.path.exists(stamp))  # Python ran
+        with open(stamp, "w") as fh:
+            fh.write("marker\n")
+        ten_min_ago = time.time() - 600
+        os.utime(stamp, (ten_min_ago, ten_min_ago))
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(open(stamp).read(), "marker\n")  # within the hour: Python skipped
+        hour_ago = time.time() - 3700
+        os.utime(stamp, (hour_ago, hour_ago))
+        self.run_hook()
+        self.assertNotEqual(open(stamp).read(), "marker\n")  # past the hour: Python ran
 
 
 if __name__ == "__main__":

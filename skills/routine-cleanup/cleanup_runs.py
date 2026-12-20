@@ -413,12 +413,12 @@ def make_plan(task_id, runs, cand, mode, cfg, cur_ids, include_engaged=False,
     buckets = {"autonomous": [], "engaged": [], "unverifiable": []}
     gone = trashed_ids()
     for d in pool:
-        if d.get("sessionId") in gone:
-            # Confirmed without a human reply when it was trashed; the app wrote
-            # its record back (someone opened it before the restart).
+        ht = human_turns(d.get("cliSessionId"))
+        if ht is None and gone.get(d.get("sessionId")) == 0:
+            # Its transcript is in the trash and had no human reply when it went
+            # there; the app wrote its record back (it was opened before the
+            # restart). A transcript that exists again is always read instead.
             d["_returned"], ht = True, 0
-        else:
-            ht = human_turns(d.get("cliSessionId"))
         d["_human"] = ht
         buckets["unverifiable" if ht is None else ("engaged" if ht > 0 else "autonomous")].append(d)
     for rows in buckets.values():
@@ -493,15 +493,51 @@ def trash_batches():
 
 
 def trashed_ids():
-    """sessionIds sitting in the trash (cached per process)."""
+    """{sessionId: human replies when trashed} for runs in the trash (cached per
+    process). Only a trashed transcript vouches for a run, so a run whose
+    transcript did not reach the trash maps to None."""
     global _TRASHED
     if _TRASHED is None:
-        _TRASHED = {r.get("sessionId") for _, m in trash_batches() for r in m["runs"]}
+        _TRASHED = {}
+        for _, m in trash_batches():
+            for r in m["runs"]:
+                sid = r.get("sessionId")
+                had_transcript = any(f["from"].endswith(".jsonl") for f in r.get("files", []))
+                h = r.get("humanReplies", 0 if had_transcript else None)
+                if had_transcript and h == 0:
+                    _TRASHED[sid] = 0
+                else:
+                    _TRASHED.setdefault(sid, None)
     return _TRASHED
 
 
-def move_to_trash(selected, now_ms):
-    """Move each archived run's files into a new trash batch. Returns (moved, refused)."""
+def trash_blockers(d, cur, now_ms, window_min):
+    """Why a run must not be moved, or None. `cur` is its record as now on disk.
+    Archiving already passed the app's own checks (not working, no unsaved
+    edits, worktree cleaned up); these cover what can change after that."""
+    if not cur:
+        return "its record is gone"
+    if not cur.get("isArchived"):
+        return "not archived"
+    if cur.get("isStarred") or cur.get("pinned") or cur.get("isPinned"):
+        return "pinned"
+    if any("worktree" in k.lower() and v for k, v in cur.items()):
+        return "has a worktree"
+    recent = max(cur.get("lastActivityAt") or 0, cur.get("lastFocusedAt") or 0)
+    if now_ms - recent <= window_min * 60000:
+        return "opened or active in the last %d min" % window_min
+    return None
+
+
+def move_to_trash(selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN):
+    """Move each eligible run's files into a new trash batch.
+
+    The manifest lists a run before any of its files move and is rewritten after
+    every move, so an interrupted run never leaves files the trash cannot find.
+    The record moves first: if it cannot move, nothing else of that run does.
+    Returns (moved, refused, partial): refused is [(run, reason)], partial lists
+    runs whose record moved but some other file did not.
+    """
     import shutil
     stamp = datetime.datetime.fromtimestamp(now_ms / 1000).strftime("%Y-%m-%d-%H%M%S")
     bdir = os.path.join(trash_root(), stamp)
@@ -510,32 +546,48 @@ def move_to_trash(selected, now_ms):
         n += 1
         bdir = os.path.join(trash_root(), "%s-%d" % (stamp, n))
     os.makedirs(bdir)
+    mpath = os.path.join(bdir, "manifest.json")
     man = {"version": __version__, "trashed_at": int(now_ms), "runs": []}
-    moved, refused = [], []
+    moved, refused, partial = [], [], []
     for d in selected:
-        # Re-read the record: only a run the app has saved as archived is moved.
-        cur = _read_json(d["_file"])
-        if not cur.get("isArchived"):
-            refused.append(d)
+        reason = trash_blockers(d, _read_json(d["_file"]), now_ms, window_min)
+        if reason:
+            refused.append((d, reason))
             continue
+        paths = artifacts(d)  # the record first
         entry = {k: d.get(k) for k in ("sessionId", "cliSessionId", "scheduledTaskId", "title", "createdAt")}
-        entry["returned"] = bool(d.get("_returned"))
-        entry["files"] = []
+        entry.update({"returned": bool(d.get("_returned")), "humanReplies": d.get("_human"),
+                      "pending": list(paths), "files": [], "failed": []})
+        man["runs"].append(entry)
+        _write_json(mpath, man)  # listed before anything moves
         sub = os.path.join(bdir, d["sessionId"])
-        os.makedirs(sub)
-        for i, src in enumerate(artifacts(d)):
+        os.makedirs(sub, exist_ok=True)
+        for i, src in enumerate(paths):
             dest = os.path.join(sub, "%02d-%s" % (i, os.path.basename(src)))
             try:
                 shutil.move(src, dest)
-            except OSError:
-                continue
-            entry["files"].append({"from": src, "to": os.path.relpath(dest, bdir)})
-        man["runs"].append(entry)
-        _write_json(os.path.join(bdir, "manifest.json"), man)  # after each run: a crash loses nothing
-        moved.append(d)
+            except OSError as e:
+                entry["failed"].append({"path": src, "error": str(e)})
+                if i == 0:
+                    break  # the record stayed: leave the whole run in place
+            else:
+                entry["files"].append({"from": src, "to": os.path.relpath(dest, bdir)})
+            finally:
+                entry["pending"].remove(src)
+                if entry["pending"] or i == 0:
+                    _write_json(mpath, man)
+        entry.pop("pending", None)
+        if not entry["files"]:
+            man["runs"].remove(entry)
+            refused.append((d, "its record could not be moved (%s)" % entry["failed"][0]["error"]))
+        else:
+            moved.append(d)
+            if entry["failed"]:
+                partial.append((d, entry["failed"]))
+        _write_json(mpath, man)
     if not man["runs"]:
         shutil.rmtree(bdir, ignore_errors=True)
-    return moved, refused
+    return moved, refused, partial
 
 
 def empty_trash(cfg, now_ms=None):
@@ -552,33 +604,63 @@ def empty_trash(cfg, now_ms=None):
     return runs, freed
 
 
-def restore_from_trash(session):
-    """Put one trashed run's files back where they were. Returns its entry or None."""
-    import shutil
+def find_in_trash(session):
+    """All trash entries for the run `session` names: (session_id, [(bdir, man, entry)]
+    oldest first), or (None, [distinct ids]) when the prefix matches several runs."""
+    hits = []
     for bdir, man in trash_batches():
         for entry in man["runs"]:
             sid = entry.get("sessionId") or ""
-            if session not in (sid, entry.get("cliSessionId")) and not sid.startswith(session) \
-                    and not sid.startswith("local_" + session):
+            if session in (sid, entry.get("cliSessionId")) or sid.startswith(session) \
+                    or sid.startswith("local_" + session):
+                hits.append((bdir, man, entry))
+    ids = sorted({e.get("sessionId") for _, _, e in hits})
+    if len(ids) > 1:
+        return None, ids
+    return (ids[0] if ids else None), hits
+
+
+def restore_from_trash(session):
+    """Put one trashed run's files back where they were.
+
+    A run trashed twice (it came back, then went again) has its original record
+    and transcript in the oldest batch and the app's written-back record in a
+    later one: the oldest copy of each path wins and later copies are dropped.
+    An existing file is replaced only if it is a record the app wrote back after
+    trashing; anything else at a destination is left alone and reported.
+    Returns (entry, kept_in_trash, error)."""
+    import shutil
+    sid, hits = find_in_trash(session)
+    if sid is None:
+        if hits:
+            return None, [], "%r matches several runs: %s" % (session, ", ".join(hits))
+        return None, [], "No run in the trash matches %r." % session
+    chosen = {}
+    for bdir, man, entry in hits:  # oldest batch first
+        for f in entry.get("files", []):
+            if f["from"] not in chosen and os.path.exists(os.path.join(bdir, f["to"])):
+                chosen[f["from"]] = os.path.join(bdir, f["to"])
+    kept = []
+    for dest, src in chosen.items():
+        if os.path.exists(dest):
+            written_back = dest.endswith(".json") and not os.path.isdir(dest) \
+                and _read_json(dest).get("sessionId") == sid
+            if not written_back:
+                kept.append(dest)
                 continue
-            for f in entry["files"]:
-                src = os.path.join(bdir, f["to"])
-                if not os.path.exists(src):
-                    continue
-                dest = f["from"]
-                if os.path.isdir(dest):
-                    shutil.rmtree(dest)
-                elif os.path.exists(dest):
-                    os.remove(dest)  # a record the app wrote back: the original wins
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                shutil.move(src, dest)
+            os.remove(dest)  # the app's write-back of a trashed record: the original wins
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(src, dest)
+    if kept:
+        return hits[0][2], kept, None  # nothing dropped from the trash while files remain there
+    for bdir, man, entry in hits:
+        if entry in man["runs"]:
             man["runs"].remove(entry)
-            if man["runs"]:
-                _write_json(os.path.join(bdir, "manifest.json"), man)
-            else:
-                shutil.rmtree(bdir, ignore_errors=True)
-            return entry
-    return None
+        if man["runs"]:
+            _write_json(os.path.join(bdir, "manifest.json"), man)
+        else:
+            shutil.rmtree(bdir, ignore_errors=True)
+    return hits[0][2], [], None
 
 
 def trash_summary(cfg):
@@ -586,41 +668,73 @@ def trash_summary(cfg):
     rows = []
     for bdir, man in trash_batches():
         age = (now - int(man.get("trashed_at") or now)) / DAY_MS
-        rows.append((os.path.basename(bdir), len(man["runs"]), size_of([bdir]), age))
+        rows.append((os.path.basename(bdir), man["runs"], size_of([bdir]), age))
     return rows
 
 
-def act_on_selection(args, selected, now_ms):
-    """--to-archive / --trash. Returns an exit code, or None for the normal output."""
+def approved_ids(path):
+    """Session ids from a plan saved with --ids-file."""
+    data = _read_json(path)
+    return {i for b in data.get("batches") or [] for i in b if isinstance(i, str)}
+
+
+def act_on_selection(args, selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN):
+    """--to-archive / --trash. Returns an exit code, or None for the normal output.
+
+    Both act only on runs in the approved plan (--approved, a file written by
+    --ids-file when the user approved it) that a fresh plan still selects: a run
+    added since, or one a moved retention boundary now catches, needs approval."""
+    if not (args.to_archive or args.trash):
+        return None
+    ok = approved_ids(args.approved)
+    if not ok:
+        print("REFUSE: %s holds no approved session ids. Plan with --ids-file <path>, get the "
+              "user's yes, then pass --approved <path>." % args.approved)
+        return 2
+    in_plan = [d for d in selected if d["sessionId"] in ok]
+    new = [d["sessionId"] for d in selected if d["sessionId"] not in ok]
+    dropped = sorted(ok - {d["sessionId"] for d in selected})
     if args.to_archive:
-        todo = [d["sessionId"] for d in selected if not d.get("isArchived")]
+        todo = [d["sessionId"] for d in in_plan if not d.get("isArchived")]
         if args.json:
-            print(json.dumps({"toArchive": todo, "alreadyArchived": len(selected) - len(todo)}))
-        else:
-            print("Runs to archive first (%d; %d already archived):" % (len(todo), len(selected) - len(todo)))
-            for sid in todo:
-                print(sid)
-        return 0
-    if args.trash:
-        if not selected:
-            print("Nothing selected; nothing moved.")
+            print(json.dumps({"toArchive": todo, "alreadyArchived": len(in_plan) - len(todo),
+                              "notApproved": len(new), "noLongerSelected": dropped}))
+            return 0
+        print("Runs to archive first (%d; %d already archived):" % (len(todo), len(in_plan) - len(todo)))
+        for sid in todo:
+            print(sid)
+    else:
+        if not in_plan:
+            print("Nothing approved is still selected; nothing moved.")
             return 1
-        moved, refused = move_to_trash(selected, now_ms)
+        moved, refused, partial = move_to_trash(in_plan, now_ms, window_min)
+        invalidate_cache()
         if args.json:
             print(json.dumps({"trashed": [d["sessionId"] for d in moved],
-                              "notArchived": [d["sessionId"] for d in refused]}))
-            return 0 if moved else 1
+                              "refused": {d["sessionId"]: r for d, r in refused},
+                              "partial": {d["sessionId"]: f for d, f in partial},
+                              "notApproved": len(new), "noLongerSelected": dropped}))
+            return 0 if moved and not partial else 1
         print("Moved %d run%s to the trash (%s)." % (len(moved), "" if len(moved) == 1 else "s", trash_root()))
         if refused:
-            print("Not moved, not archived yet (%d): archive them, then run --trash again:" % len(refused))
-            for d in refused:
-                print("  " + d["sessionId"])
+            print("Not moved (%d):" % len(refused))
+            for d, r in refused:
+                print("  %s  %s" % (d["sessionId"], r))
+        if partial:
+            print("Moved, but some files stayed behind (%d); they are listed in the manifest:" % len(partial))
+            for d, f in partial:
+                print("  %s  %s" % (d["sessionId"], "; ".join(x["path"] for x in f)))
         if moved:
             print("\nNEXT: quit the Claude app completely and reopen it. Until then, do not open any of "
                   "these runs: opening one makes the app write its record back. If that happens it "
                   "shows as 'transcript unavailable' and the next cleanup deletes it again.")
-        return 0 if moved else 1
-    return None
+    if new:
+        print("\n%d run%s the plan now selects %s not approved and %s left alone: show a new plan "
+              "to include them." % (len(new), "" if len(new) == 1 else "s",
+                                    "was" if len(new) == 1 else "were", "was" if len(new) == 1 else "were"))
+    if dropped:
+        print("%d approved run%s no longer selected and left alone." % (len(dropped), " is" if len(dropped) == 1 else "s are"))
+    return 0
 
 
 # ---------------------------------------------------------------- reminder
@@ -639,6 +753,18 @@ def write_cache(count, batches, per_routine):
         _write_json(cache_path(), cache)
     except OSError:
         pass
+
+
+def invalidate_cache():
+    """Make the reminder recount on its next check (policy change, trash, restore)."""
+    cache = _read_json(cache_path())
+    if cache:
+        cache["checked_at"] = 0
+        cache.pop("refresh_started_at", None)
+        try:
+            _write_json(cache_path(), cache)
+        except OSError:
+            pass
 
 
 def spawn_refresh():
@@ -739,6 +865,8 @@ def build_parser():
                     help="trash mode, step 1: list the selected runs that still need archiving")
     tr.add_argument("--trash", action="store_true",
                     help="trash mode, step 2: move the selected (archived) runs' files to the plugin's trash")
+    ap.add_argument("--approved", metavar="PATH",
+                    help="with --to-archive/--trash: the plan the user approved, saved with --ids-file")
     tr.add_argument("--empty-trash", action="store_true",
                     help="delete for good the trash batches older than trash_days (default %d)" % DEFAULT_TRASH_DAYS)
     tr.add_argument("--restore", metavar="SESSION", help="put one trashed run back, by id or unique prefix")
@@ -791,7 +919,8 @@ def sweep(args, cfg, recs, routines, cur_ids):
     if args.refresh_cache:
         return 0
     now_ms = plans[0]["now_ms"] if plans else datetime.datetime.now().timestamp() * 1000
-    acted = act_on_selection(args, [d for p in plans for d in p["selected"]], now_ms)
+    acted = act_on_selection(args, [d for p in plans for d in p["selected"]], now_ms,
+                             plans[0]["window_min"] if plans else DEFAULT_LIVE_WINDOW_MIN)
     if acted is not None:
         return acted
     freed = sum(p["freed"] for p in plans)
@@ -856,9 +985,16 @@ def trash_command(args):
               % (runs, "" if runs == 1 else "s", trash_days(cfg), mb(freed)))
         return 0
     if args.restore:
-        entry = restore_from_trash(args.restore)
-        if not entry:
-            print("No run in the trash matches %r." % args.restore)
+        entry, kept, err = restore_from_trash(args.restore)
+        if err:
+            print(err)
+            return 2 if "several" in err else 1
+        invalidate_cache()
+        if kept:
+            print("Partly restored %s: these destinations already hold something else, so their "
+                  "trashed copies stayed in the trash:" % entry["sessionId"])
+            for k in kept:
+                print("  " + k)
             return 1
         print("Restored %s (%s, %s). Quit and reopen the app to see it again."
               % (entry["sessionId"], entry.get("title"), loc(entry.get("createdAt"))))
@@ -868,8 +1004,13 @@ def trash_command(args):
         print("The trash is empty.")
         return 0
     print("Trash (%s), emptied after %d days:" % (trash_root(), trash_days(cfg)))
-    for name, n, size, age in rows:
-        print("  %s  %4d runs  %9s  %.1f days old" % (name, n, mb(size), age))
+    for name, runs, size, age in rows:
+        print("  %s  %4d runs  %9s  %.1f days old" % (name, len(runs), mb(size), age))
+        for r in runs:
+            note = "  (came back once)" if r.get("returned") else ""
+            if r.get("failed"):
+                note += "  (%d file(s) stayed behind)" % len(r["failed"])
+            print("      %s  %s  %s%s" % (r.get("sessionId"), loc(r.get("createdAt")), r.get("title") or "", note))
     return 0
 
 
@@ -887,6 +1028,9 @@ def main(argv=None):
     bulk = args.keep is not None or args.keep_days is not None or args.older_than is not None
     if (args.trash or args.to_archive) and not (args.all or bulk):
         print("--trash and --to-archive act on a plan: add --all, or --routine with --keep/--keep-days/--older-than.")
+        return 2
+    if (args.trash or args.to_archive) and not args.approved:
+        print("--trash and --to-archive need --approved <path>: the plan the user approved, saved with --ids-file.")
         return 2
     if args.all and (args.routine or bulk or args.session or args.save_policy or args.forget_policy):
         print("--all plans every saved routine; it does not combine with --routine, --keep, "
@@ -929,6 +1073,7 @@ def main(argv=None):
         if isinstance(rs, dict) and args.routine in rs:
             del rs[args.routine]
             _write_json(config_path(), cfg)
+            invalidate_cache()
             print("Forgot the saved keep limit for %s." % args.routine)
         else:
             print("No saved keep limit for %s." % args.routine)
@@ -967,6 +1112,7 @@ def main(argv=None):
         rule = {k: v for k, v in (("keep", args.keep), ("keep_days", args.keep_days)) if v is not None}
         rs[task_id] = rule
         _write_json(config_path(), cfg)
+        invalidate_cache()
         if not args.json:
             print("Saved: %s, %s. --all and the daily reminder now include it.\n"
                   % (task_id, describe_rule(rule.get("keep"), rule.get("keep_days"))))
@@ -1003,7 +1149,7 @@ def main(argv=None):
     batches = chunk(ids)
     freed, now_ms, window_min = p["freed"], p["now_ms"], p["window_min"]
     skipped_current, skipped_live = p["skipped_current"], p["skipped_live"]
-    acted = act_on_selection(args, p["selected"], now_ms)
+    acted = act_on_selection(args, p["selected"], now_ms, window_min)
     if acted is not None:
         return acted
 

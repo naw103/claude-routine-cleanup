@@ -150,8 +150,9 @@ happy to delete those runs too, either say so when asked or make it the default:
 For a big cleanup there is a second way to delete, which needs one app restart instead
 of a card per 25 runs. Claude offers it when a plan would need more than two cards.
 
-1. Claude archives the selected runs (no prompts in auto mode).
-2. It moves their files into `~/.claude/routine-cleanup-trash/`.
+1. Claude archives the runs in the plan you approved (no prompts in auto mode).
+2. It moves their files into `~/.claude/routine-cleanup-trash/`. Only runs from the
+   approved plan move; it skips pinned runs and anything opened in the last 15 minutes.
 3. You quit the Claude app and reopen it. The runs are gone.
 
 Why this works when deleting files normally does not: the app writes a run's record
@@ -228,7 +229,7 @@ python3 skills/routine-cleanup/cleanup_runs.py --routine ID --keep 10 --json
 | `--keep N` / `--session ID` | bulk, or one run by id or unique prefix |
 | `--keep-days D` | keep runs active in the last D days (with `--keep N`, never fewer than N) |
 | `--older-than YYYY-MM-DD` | consider only runs last active before that date |
-| `--to-archive` / `--trash` | trash mode: runs still to archive / move archived runs to the trash |
+| `--to-archive` / `--trash` + `--approved PATH` | trash mode, on a plan saved with `--ids-file`: runs still to archive / move them to the trash |
 | `--empty-trash` / `--restore ID` / `--list-trash` | empty trash past `trash_days` / put one run back / show the trash |
 | `--save-policy` / `--forget-policy` | remember or drop a routine's keep limit |
 | `--all` | sweep every routine with a saved keep limit, in shared batches |

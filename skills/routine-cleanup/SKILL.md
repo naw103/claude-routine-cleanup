@@ -101,19 +101,24 @@ clicked or just archived) and saves again; after a restart it reads records from
 
 0. **Every cleanup run starts with** `P --empty-trash`. It deletes for good the trash
    batches older than `trash_days` (config, default 14) and reports what it freed.
-1. Plan and get a clear yes as in steps 1 to 4. Say there are no cards, but the user must
-   quit and reopen the app afterwards, and must not open those runs before then.
-2. `P <same plan flags> --to-archive` lists the selected runs not archived yet. Archive
-   each with `mcp__ccd_session_mgmt__archive_session` (up to 20 calls per message).
-3. `P <same plan flags> --trash` moves the archived runs' files into
-   `~/.claude/routine-cleanup-trash/`. It refuses runs that are not archived; archive
-   those and run it again.
+1. Plan with `--ids-file <scratch path>` and get a clear yes as in steps 1 to 4. Say
+   there are no cards, but the user must quit and reopen the app afterwards, and must not
+   open those runs before then. That file is the approved plan.
+2. `P <same plan flags> --to-archive --approved <that path>` lists the approved runs not
+   archived yet. Archive each with `mcp__ccd_session_mgmt__archive_session` (up to 20
+   calls per message).
+3. `P <same plan flags> --trash --approved <that path>` moves the archived runs' files
+   into `~/.claude/routine-cleanup-trash/`. Both steps act only on runs in the approved
+   plan that a fresh plan still selects; runs added since are reported, not touched (show
+   a new plan for them). `--trash` refuses runs that are not archived, pinned, or opened
+   or active in the last 15 minutes, and lists any whose files did not all move.
 4. Tell the user to quit the app completely and reopen it, without opening those runs
    first.
 
 A run opened before the restart comes back as a "transcript unavailable" entry. Nothing
-is lost and nothing needs restoring: its id is still in the trash, so the next cleanup
-selects it again, even when unverifiable runs are protected. Undo one run with
+is lost and nothing needs restoring: its id and its no-reply classification are still in
+the trash, so the next cleanup selects it again, even when unverifiable runs are
+protected. If its transcript exists again, the planner reads that instead. Undo one run with
 `P --restore <id-or-prefix>` (then restart the app); `P --list-trash` shows the trash.
 
 ## Sweep: every saved routine at once
@@ -156,7 +161,7 @@ interval (default 24). The hook looks at most once an hour; that is fixed.
 | `--keep-days D` / `--older-than YYYY-MM-DD` | keep the last D days / consider only runs before a date; `--keep N` then acts as a floor |
 | `--save-policy` / `--forget-policy` | with `--routine` (and `--keep` and/or `--keep-days`): remember or drop its limit |
 | `--all` | sweep every routine with a saved keep limit, in shared batches |
-| `--to-archive` / `--trash` | trash mode: list runs to archive / move archived runs' files to the trash |
+| `--to-archive` / `--trash` + `--approved PATH` | trash mode: list approved runs to archive / move them to the trash |
 | `--empty-trash` / `--restore ID` / `--list-trash` | delete trash older than `trash_days` / put one run back / show the trash |
 | `--include-engaged` | also select runs a human replied in |
 | `--include-unverifiable` / `--exclude-unverifiable` | override the config default |

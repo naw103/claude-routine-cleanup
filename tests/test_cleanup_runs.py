@@ -674,6 +674,80 @@ class TrashTests(Sandbox):
         self.assertEqual(code, 1)
 
 
+    def test_engaged_history_survives_missing_or_regenerated_transcript(self):
+        b = self.archived(age_days=40, messages=[user("keep this")])
+        rec = json.load(open(self.record_path(b)))
+        self.trash(*(self.PLAN + ("--include-engaged",)))  # trashed with an explicit yes
+        json.dump(rec, open(self.record_path(b), "w"))  # written back, transcript gone
+        code, p = self.plan(*(self.PLAN + ("--include-unverifiable",)))
+        self.assertEqual(p["selected"]["batches"], [])
+        self.assertEqual(len(p["buckets"]["engaged"]["runs"]), 1)
+        with open(self.transcript(1), "w") as fh:  # a transcript with no replies appears
+            fh.write(json.dumps(user(KICKOFF)) + "\n")
+        code, p = self.plan(*(self.PLAN + ("--include-unverifiable",)))
+        self.assertEqual(p["selected"]["batches"], [])
+
+    def test_partial_move_is_finished_later_and_its_batch_kept_until_then(self):
+        b = self.archived(age_days=40)
+        import shutil
+        orig = shutil.move
+
+        def flaky(src, dest):
+            if src.endswith(".jsonl"):
+                raise OSError("busy")
+            return orig(src, dest)
+        shutil.move = flaky
+        try:
+            self.trash(*self.PLAN)
+        finally:
+            shutil.move = orig
+        [batch] = self.trash_dirs()
+        mpath = os.path.join(self.trash_root(), batch, "manifest.json")
+        man = json.load(open(mpath))
+        man["trashed_at"] -= 30 * DAY
+        json.dump(man, open(mpath, "w"))
+        shutil.move = lambda src, dest: (_ for _ in ()).throw(OSError("still busy")) \
+            if src.endswith(".jsonl") else orig(src, dest)
+        try:
+            code, out = self.text("--empty-trash")
+        finally:
+            shutil.move = orig
+        self.assertIn("Kept " + batch, out)
+        self.assertTrue(os.path.exists(self.transcript(1)))
+        code, out = self.text("--empty-trash")  # the file is free now: moved, then deleted
+        self.assertEqual(self.trash_dirs(), [])
+        self.assertFalse(os.path.exists(self.transcript(1)))
+
+    def test_failed_purge_is_reported(self):
+        self.archived(age_days=40)
+        self.trash(*self.PLAN)
+        [batch] = self.trash_dirs()
+        mpath = os.path.join(self.trash_root(), batch, "manifest.json")
+        man = json.load(open(mpath))
+        man["trashed_at"] -= 30 * DAY
+        json.dump(man, open(mpath, "w"))
+        import shutil
+        orig = shutil.rmtree
+        shutil.rmtree = lambda path, *a, **k: (_ for _ in ()).throw(OSError(13, "denied", path))
+        try:
+            code, out = self.text("--empty-trash")
+        finally:
+            shutil.rmtree = orig
+        self.assertEqual(code, 1)
+        self.assertIn("0 runs older than", out)
+        self.assertIn("Could not delete " + batch, out)
+
+    def test_to_archive_skips_runs_trash_would_refuse(self):
+        a = self.run_(age_days=40)
+        p = self.run_(age_days=41, isStarred=True)
+        approved = self.approve(*self.PLAN)
+        code, out = self.text(*(self.PLAN + ("--to-archive", "--approved", approved)))
+        head = out.split("Skipped")[0]
+        self.assertIn(a, head)
+        self.assertNotIn(p, head)
+        self.assertIn("pinned", out)
+
+
 class RemindIntervalTests(HookTests):
     def test_remind_every_hours(self):
         self.backlog()

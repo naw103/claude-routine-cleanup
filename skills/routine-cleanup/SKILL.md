@@ -100,7 +100,8 @@ Why it works: the app writes a run's record back only if it has that run loaded 
 clicked or just archived) and saves again; after a restart it reads records from disk.
 
 0. **Every cleanup run starts with** `P --empty-trash`. It deletes for good the trash
-   batches older than `trash_days` (config, default 14) and reports what it freed.
+   batches older than `trash_days` (config, default 14) and reports what it freed,
+   any batch it kept because a file has not moved in yet, and any it could not delete.
 1. Plan with `--ids-file <scratch path>` and get a clear yes as in steps 1 to 4. Say
    there are no cards, but the user must quit and reopen the app afterwards, and must not
    open those runs before then. That file is the approved plan.

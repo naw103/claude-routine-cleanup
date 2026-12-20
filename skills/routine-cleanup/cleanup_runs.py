@@ -414,7 +414,12 @@ def make_plan(task_id, runs, cand, mode, cfg, cur_ids, include_engaged=False,
     gone = trashed_ids()
     for d in pool:
         ht = human_turns(d.get("cliSessionId"))
-        if ht is None and gone.get(d.get("sessionId")) == 0:
+        known = gone.get(d.get("sessionId"))
+        if known:
+            # A trashed copy had human replies: it stays engaged whatever the
+            # current transcript says, or if there is none.
+            ht = max(ht or 0, known)
+        elif ht is None and known == 0:
             # Its transcript is in the trash and had no human reply when it went
             # there; the app wrote its record back (it was opened before the
             # restart). A transcript that exists again is always read instead.
@@ -493,12 +498,11 @@ def trash_batches():
 
 
 def trashed_ids():
-    """{sessionId: 0 or None} for runs in the trash (cached per process).
+    """{sessionId: replies} for runs in the trash (cached per process).
 
-    0 means the trash vouches that the run had no human reply: at least one
-    trashed copy of its transcript had none, and no trashed copy had one or
-    lacked a classification. Any sign of a reply, anywhere in its trash history,
-    gives None, so the run keeps the usual protection."""
+    A positive number: some trashed copy had that many human replies, so the run
+    stays engaged for good. 0: the trash vouches it had none (a trashed copy of
+    its transcript had none and no copy had any). None: the trash cannot say."""
     global _TRASHED
     if _TRASHED is None:
         seen = {}
@@ -507,24 +511,26 @@ def trashed_ids():
                 sid = r.get("sessionId")
                 had_transcript = any(f["from"].endswith(".jsonl") for f in r.get("files", []))
                 h = r.get("humanReplies", 0 if had_transcript else None)
-                state = seen.get(sid, "unknown")
+                prev = seen.get(sid)
                 if h is not None and h > 0:
-                    seen[sid] = "engaged"
-                elif had_transcript and h == 0 and state != "engaged":
-                    seen[sid] = "clean"
+                    seen[sid] = max(h, prev or 0)
+                elif had_transcript and h == 0 and not prev:
+                    seen[sid] = 0
                 else:
-                    seen.setdefault(sid, "unknown")
-        _TRASHED = {sid: (0 if st == "clean" else None) for sid, st in seen.items()}
+                    seen.setdefault(sid, None)
+        _TRASHED = seen
     return _TRASHED
 
 
-def trash_blockers(d, cur, now_ms, window_min):
+def trash_blockers(d, cur, now_ms, window_min, need_archived=True):
     """Why a run must not be moved, or None. `cur` is its record as now on disk.
     Archiving already passed the app's own checks (not working, no unsaved
-    edits, worktree cleaned up); these cover what can change after that."""
+    edits, worktree cleaned up); these cover what can change after that.
+    --to-archive uses them too (without the archive check), so nothing is
+    archived that --trash would then refuse."""
     if not cur:
         return "its record is gone"
-    if not cur.get("isArchived"):
+    if need_archived and not cur.get("isArchived"):
         return "not archived"
     if cur.get("isStarred") or cur.get("pinned") or cur.get("isPinned"):
         return "pinned"
@@ -574,7 +580,7 @@ def move_to_trash(selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN):
             try:
                 shutil.move(f["from"], os.path.join(bdir, f["to"]))
             except OSError as e:
-                entry["failed"].append({"path": f["from"], "error": str(e)})
+                entry["failed"].append({"from": f["from"], "to": f["to"], "path": f["from"], "error": str(e)})
             else:
                 entry["files"].append(f)
             # Only a finished move or a reported failure leaves `pending`: if the
@@ -600,18 +606,71 @@ def move_to_trash(selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN):
     return moved, refused, partial
 
 
+def unfinished(entry):
+    return entry.get("pending") or entry.get("failed")
+
+
+def reconcile_trash():
+    """Finish moves an earlier --trash left undone (a failed or interrupted move).
+    A source still in place is moved to its planned destination; one already at
+    its destination is recorded as moved; one gone from both is dropped. Returns
+    the number of runs still unfinished."""
+    import shutil
+    left = 0
+    for bdir, man in trash_batches():
+        changed = False
+        for entry in man["runs"]:
+            if not unfinished(entry):
+                continue
+            still = []
+            for item in list(entry.get("pending") or []) + list(entry.get("failed") or []):
+                src, dest = item["from"], os.path.join(bdir, item.get("to") or "")
+                if not item.get("to"):
+                    still.append(item)  # written before destinations were recorded
+                elif os.path.exists(src):
+                    try:
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.move(src, dest)
+                        entry["files"].append({"from": src, "to": item["to"]})
+                    except OSError as e:
+                        still.append(dict(item, path=src, error=str(e)))
+                elif os.path.exists(dest):
+                    entry["files"].append({"from": src, "to": item["to"]})
+            entry.pop("pending", None)
+            entry["failed"] = still
+            changed = True
+            left += 1 if still else 0
+        if changed:
+            _write_json(os.path.join(bdir, "manifest.json"), man)
+    return left
+
+
 def empty_trash(cfg, now_ms=None):
-    """Delete for good the trash batches older than trash_days. Returns (runs, bytes)."""
+    """Delete for good the trash batches older than trash_days. A batch with
+    unfinished moves is kept until they are done, so nothing is left orphaned
+    outside it. Returns (runs, bytes, kept, failed): kept are unfinished batches,
+    failed are batches that could not be deleted."""
     import shutil
     now_ms = now_ms if now_ms is not None else datetime.datetime.now().timestamp() * 1000
+    reconcile_trash()
     limit = trash_days(cfg) * DAY_MS
     runs = freed = 0
+    kept, failed = [], []
     for bdir, man in trash_batches():
-        if now_ms - int(man.get("trashed_at") or now_ms) >= limit:
-            freed += size_of([bdir])
-            runs += len(man["runs"])
-            shutil.rmtree(bdir, ignore_errors=True)
-    return runs, freed
+        if now_ms - int(man.get("trashed_at") or now_ms) < limit:
+            continue
+        if any(unfinished(e) for e in man["runs"]):
+            kept.append(os.path.basename(bdir))
+            continue
+        size = size_of([bdir])
+        try:
+            shutil.rmtree(bdir)
+        except OSError as e:
+            failed.append((os.path.basename(bdir), getattr(e, "filename", None) or str(e)))
+            continue
+        freed += size
+        runs += len(man["runs"])
+    return runs, freed, kept, failed
 
 
 def trash_summary(cfg):
@@ -646,18 +705,29 @@ def act_on_selection(args, selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN)
     new = [d["sessionId"] for d in selected if d["sessionId"] not in ok]
     dropped = sorted(ok - {d["sessionId"] for d in selected})
     if args.to_archive:
-        todo = [d["sessionId"] for d in in_plan if not d.get("isArchived")]
+        skip = {}
+        for d in in_plan:
+            r = trash_blockers(d, _read_json(d["_file"]), now_ms, window_min, need_archived=False)
+            if r:
+                skip[d["sessionId"]] = r
+        ready = [d for d in in_plan if d["sessionId"] not in skip]
+        todo = [d["sessionId"] for d in ready if not d.get("isArchived")]
         if args.json:
-            print(json.dumps({"toArchive": todo, "alreadyArchived": len(in_plan) - len(todo),
-                              "notApproved": len(new), "noLongerSelected": dropped}))
+            print(json.dumps({"toArchive": todo, "alreadyArchived": len(ready) - len(todo),
+                              "skipped": skip, "notApproved": len(new), "noLongerSelected": dropped}))
             return 0
-        print("Runs to archive first (%d; %d already archived):" % (len(todo), len(in_plan) - len(todo)))
+        print("Runs to archive first (%d; %d already archived):" % (len(todo), len(ready) - len(todo)))
         for sid in todo:
             print(sid)
+        if skip:
+            print("Skipped, trash mode would refuse them (%d):" % len(skip))
+            for sid, r in skip.items():
+                print("  %s  %s" % (sid, r))
     else:
         if not in_plan:
             print("Nothing approved is still selected; nothing moved.")
             return 1
+        reconcile_trash()
         moved, refused, partial = move_to_trash(in_plan, now_ms, window_min)
         invalidate_cache()
         if args.json:
@@ -934,10 +1004,14 @@ def sweep(args, cfg, recs, routines, cur_ids):
 def trash_command(args):
     cfg = load_config()
     if args.empty_trash:
-        runs, freed = empty_trash(cfg)
+        runs, freed, kept, failed = empty_trash(cfg)
         print("Emptied the trash: %d run%s older than %d days deleted for good, %s freed."
               % (runs, "" if runs == 1 else "s", trash_days(cfg), mb(freed)))
-        return 0
+        for name in kept:
+            print("Kept %s: some of its files have not moved into the trash yet (see --list-trash)." % name)
+        for name, path in failed:
+            print("Could not delete %s (first failure: %s)." % (name, path))
+        return 1 if failed else 0
     rows = trash_summary(cfg)
     if not rows:
         print("The trash is empty.")

@@ -118,8 +118,9 @@ clicked or just archived) and saves again; after a restart it reads records from
 A run opened before the restart comes back as a "transcript unavailable" entry. Nothing
 is lost and nothing needs restoring: its id and its no-reply classification are still in
 the trash, so the next cleanup selects it again, even when unverifiable runs are
-protected. If its transcript exists again, the planner reads that instead. Undo one run with
-`P --restore <id-or-prefix>` (then restart the app); `P --list-trash` shows the trash.
+protected. If its transcript exists again, or any trashed copy of it had a human reply,
+it keeps the usual protection. `P --list-trash` shows the trash. There is no restore
+command: trashed runs were approved for deletion, and the trash only delays it.
 
 ## Sweep: every saved routine at once
 
@@ -162,7 +163,7 @@ interval (default 24). The hook looks at most once an hour; that is fixed.
 | `--save-policy` / `--forget-policy` | with `--routine` (and `--keep` and/or `--keep-days`): remember or drop its limit |
 | `--all` | sweep every routine with a saved keep limit, in shared batches |
 | `--to-archive` / `--trash` + `--approved PATH` | trash mode: list approved runs to archive / move them to the trash |
-| `--empty-trash` / `--restore ID` / `--list-trash` | delete trash older than `trash_days` / put one run back / show the trash |
+| `--empty-trash` / `--list-trash` | delete trash older than `trash_days` / show the trash |
 | `--include-engaged` | also select runs a human replied in |
 | `--include-unverifiable` / `--exclude-unverifiable` | override the config default |
 | `--live-window-minutes M` | skip runs active this recently (default 15) |

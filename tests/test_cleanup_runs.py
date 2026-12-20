@@ -551,10 +551,11 @@ class TrashTests(Sandbox):
         self.assertTrue(os.path.exists(self.record_path(b)))
         self.assertTrue(os.path.exists(self.transcript(1)))  # transcript not moved either
         self.assertIn("Moved 0 runs", out)
+        self.assertEqual(code, 1)
         self.assertIn("could not be moved", out)
         self.assertEqual(self.trash_dirs(), [])
 
-    def test_later_file_failure_is_reported_and_restorable(self):
+    def test_later_file_failure_is_reported(self):
         b = self.archived(age_days=40)
         import shutil
         orig = shutil.move
@@ -571,8 +572,7 @@ class TrashTests(Sandbox):
         self.assertIn("some files stayed behind", out)
         [batch] = self.trash_dirs()
         self.assertEqual(self.manifest(batch)["runs"][0]["failed"][0]["error"], "disk full")
-        code, out = self.text("--restore", b)
-        self.assertTrue(os.path.exists(self.record_path(b)))
+        self.assertEqual(code, 1)
 
     def test_interrupted_move_is_still_listed(self):
         b = self.archived(age_days=40)
@@ -593,9 +593,12 @@ class TrashTests(Sandbox):
             shutil.move = orig
         code, out = self.text("--list-trash")
         self.assertIn(b, out)
-        code, out = self.text("--restore", b)
-        self.assertEqual(code, 0)
-        self.assertTrue(os.path.exists(self.record_path(b)))
+        [batch] = self.trash_dirs()
+        [entry] = self.manifest(batch)["runs"]
+        # The record's move is recorded; the transcript's planned destination is still listed.
+        self.assertEqual(len(entry["files"]), 1)
+        self.assertTrue(entry["pending"][0]["from"].endswith(".jsonl"))
+        self.assertTrue(entry["pending"][0]["to"].startswith(b))
 
     def test_returned_run_is_selected_again_even_when_unverifiable_is_protected(self):
         b = self.archived(age_days=40)
@@ -619,39 +622,6 @@ class TrashTests(Sandbox):
         code, p = self.plan(*self.PLAN)
         self.assertEqual(p["selected"]["batches"], [])
         self.assertEqual(len(p["buckets"]["engaged"]["runs"]), 1)
-
-    def test_restore_twice_trashed_run_keeps_the_original_record(self):
-        b = self.archived(age_days=40)
-        original = open(self.record_path(b)).read()
-        self.trash(*self.PLAN)
-        with open(self.record_path(b), "w") as fh:  # written back, then trashed again
-            fh.write(json.dumps({"sessionId": b, "scheduledTaskId": "nightly", "isArchived": True,
-                                 "createdAt": NOW - 40 * DAY, "transcriptUnavailable": True}))
-        self.trash(*self.PLAN)
-        self.assertEqual(len(self.trash_dirs()), 2)
-        code, out = self.text("--restore", b)
-        self.assertEqual(code, 0)
-        self.assertEqual(open(self.record_path(b)).read(), original)
-        self.assertTrue(os.path.exists(self.transcript(1)))
-        self.assertEqual(self.trash_dirs(), [])
-        code, out = self.text("--restore", b)  # nothing left to overwrite it with
-        self.assertEqual(code, 1)
-        self.assertEqual(open(self.record_path(b)).read(), original)
-
-    def test_restore_refuses_ambiguous_prefix_and_leaves_other_files(self):
-        a = self.archived(age_days=41)
-        b = self.archived(age_days=40)
-        self.trash(*self.PLAN)
-        code, out = self.text("--restore", "local_000")
-        self.assertEqual(code, 2)
-        self.assertIn("several runs", out)
-        os.makedirs(os.path.dirname(self.transcript(1)), exist_ok=True)
-        with open(self.transcript(1), "w") as fh:
-            fh.write("something new\n")
-        code, out = self.text("--restore", a)
-        self.assertEqual(code, 1)
-        self.assertEqual(open(self.transcript(1)).read(), "something new\n")
-        self.assertIn("Partly restored", out)
 
     def test_empty_trash_after_configured_days(self):
         self.archived(age_days=40)
@@ -686,6 +656,24 @@ class TrashTests(Sandbox):
         self.assertFalse(os.path.exists(self.record_path(b)))
 
 
+    def test_any_reply_in_trash_history_keeps_protection(self):
+        b = self.archived(age_days=40)
+        rec = json.load(open(self.record_path(b)))
+        self.trash(*self.PLAN)  # trashed with no reply
+        json.dump(rec, open(self.record_path(b), "w"))
+        with open(self.transcript(1), "w") as fh:  # came back and got a reply
+            fh.write(json.dumps(user(KICKOFF)) + "\n" + json.dumps(user("keep this")) + "\n")
+        self.trash(*(self.PLAN + ("--include-engaged",)))  # trashed again, with the override
+        json.dump(rec, open(self.record_path(b), "w"))  # written back once more
+        code, p = self.plan(*(self.PLAN + ("--exclude-unverifiable",)))
+        self.assertEqual(p["selected"]["batches"], [])
+
+    def test_nothing_moved_is_a_failure_exit(self):
+        self.run_(age_days=40)  # not archived
+        code, out = self.trash(*self.PLAN)
+        self.assertEqual(code, 1)
+
+
 class RemindIntervalTests(HookTests):
     def test_remind_every_hours(self):
         self.backlog()
@@ -700,6 +688,15 @@ class RemindIntervalTests(HookTests):
         cfg["remind_every_hours"] = 2
         json.dump(cfg, open(os.path.join(self.claude, "routine-cleanup.json"), "w"))
         self.assertIn("reminder", self.hook())
+
+    def test_one_off_overrides_do_not_feed_the_reminder(self):
+        for i in range(30):
+            self.run_(age_days=100 - i, messages=[user("hi")])  # all engaged
+        self.text("--routine", "nightly", "--keep", "0", "--save-policy")
+        self.text("--all", "--include-engaged")
+        self.assertEqual(self.hook(), "")  # no count from the override run: recount instead
+        self.text("--all", "--refresh-cache")
+        self.assertEqual(self.hook(), "")  # default protections select nothing
 
     def test_policy_change_invalidates_the_count(self):
         self.backlog()

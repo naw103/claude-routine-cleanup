@@ -161,9 +161,10 @@ After a restart it reads from disk. So **don't open those runs before restarting
 you do, the run comes back as "transcript unavailable"; nothing is lost, and the next
 cleanup deletes it again.
 
-The trash is emptied at the start of each cleanup, for batches older than 14 days, so you
-have two weeks to change your mind (`--restore <id>` puts a run back). Change the window
-with `"trash_days"` in `~/.claude/routine-cleanup.json`; 0 deletes on the next run.
+The trash is emptied at the start of each cleanup, for batches older than 14 days. Until
+then the files are still on disk, and each batch's `manifest.json` records where every
+file came from. Change the window with `"trash_days"` in `~/.claude/routine-cleanup.json`;
+0 deletes on the next run.
 
 This mode is new: it relies on how the desktop app stores runs, which Anthropic could
 change. The card-per-25 path through the app's own delete tool stays the default.
@@ -230,7 +231,7 @@ python3 skills/routine-cleanup/cleanup_runs.py --routine ID --keep 10 --json
 | `--keep-days D` | keep runs active in the last D days (with `--keep N`, never fewer than N) |
 | `--older-than YYYY-MM-DD` | consider only runs last active before that date |
 | `--to-archive` / `--trash` + `--approved PATH` | trash mode, on a plan saved with `--ids-file`: runs still to archive / move them to the trash |
-| `--empty-trash` / `--restore ID` / `--list-trash` | empty trash past `trash_days` / put one run back / show the trash |
+| `--empty-trash` / `--list-trash` | empty trash past `trash_days` / show the trash |
 | `--save-policy` / `--forget-policy` | remember or drop a routine's keep limit |
 | `--all` | sweep every routine with a saved keep limit, in shared batches |
 | `--include-engaged` | also select runs you replied in |

@@ -610,66 +610,66 @@ def unfinished(entry):
     return entry.get("pending") or entry.get("failed")
 
 
-def reconcile_trash():
-    """Finish moves an earlier --trash left undone (a failed or interrupted move).
-    A source still in place is moved to its planned destination; one already at
-    its destination is recorded as moved; one gone from both is dropped. Returns
-    the number of runs still unfinished."""
-    import shutil
-    left = 0
-    for bdir, man in trash_batches():
-        changed = False
-        for entry in man["runs"]:
-            if not unfinished(entry):
-                continue
-            still = []
-            for item in list(entry.get("pending") or []) + list(entry.get("failed") or []):
-                src, dest = item["from"], os.path.join(bdir, item.get("to") or "")
-                if not item.get("to"):
-                    still.append(item)  # written before destinations were recorded
-                elif os.path.exists(src):
-                    try:
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        shutil.move(src, dest)
-                        entry["files"].append({"from": src, "to": item["to"]})
-                    except OSError as e:
-                        still.append(dict(item, path=src, error=str(e)))
-                elif os.path.exists(dest):
-                    entry["files"].append({"from": src, "to": item["to"]})
-            entry.pop("pending", None)
-            entry["failed"] = still
-            changed = True
-            left += 1 if still else 0
-        if changed:
-            _write_json(os.path.join(bdir, "manifest.json"), man)
+def settle(entry, bdir):
+    """Bookkeeping only, never a move: an unfinished item whose file already
+    sits at its trash destination (moved just before an interruption) counts as
+    moved; one whose source is gone and never reached the trash is dropped.
+    Returns the items still unfinished, with their sources still in place."""
+    left = []
+    for item in list(entry.get("pending") or []) + list(entry.get("failed") or []):
+        src = item["from"]
+        dest = os.path.join(bdir, item["to"]) if item.get("to") else None
+        if os.path.exists(src):
+            left.append(item)
+        elif dest and os.path.exists(dest):
+            entry["files"].append({"from": src, "to": item["to"]})
+    entry.pop("pending", None)
+    entry["failed"] = left
     return left
 
 
 def empty_trash(cfg, now_ms=None):
-    """Delete for good the trash batches older than trash_days. A batch with
-    unfinished moves is kept until they are done, so nothing is left orphaned
-    outside it. Returns (runs, bytes, kept, failed): kept are unfinished batches,
-    failed are batches that could not be deleted."""
+    """Delete for good the trashed runs in batches older than trash_days.
+
+    Nothing is ever moved after the fact. A run with a file that never reached
+    the trash (a move failed or was interrupted) is kept and reported with that
+    file's path until the file is gone; the rest of its batch is still deleted.
+    Each run's folder goes first and the batch's manifest last, so a failure
+    part-way never leaves files the trash no longer lists.
+    Returns (runs, bytes, kept, failed): kept is [(run id, [paths still in place])],
+    failed is [(run id or batch, path)]."""
     import shutil
     now_ms = now_ms if now_ms is not None else datetime.datetime.now().timestamp() * 1000
-    reconcile_trash()
     limit = trash_days(cfg) * DAY_MS
     runs = freed = 0
     kept, failed = [], []
     for bdir, man in trash_batches():
         if now_ms - int(man.get("trashed_at") or now_ms) < limit:
             continue
-        if any(unfinished(e) for e in man["runs"]):
-            kept.append(os.path.basename(bdir))
+        mpath = os.path.join(bdir, "manifest.json")
+        for entry in list(man["runs"]):
+            if unfinished(entry) and settle(entry, bdir):
+                kept.append((entry["sessionId"], [i["from"] for i in entry["failed"]]))
+                continue
+            sub = os.path.join(bdir, entry["sessionId"])
+            size = size_of([sub])
+            try:
+                if os.path.exists(sub):
+                    shutil.rmtree(sub)
+            except OSError as e:
+                failed.append((entry["sessionId"], getattr(e, "filename", None) or str(e)))
+                continue
+            man["runs"].remove(entry)
+            runs += 1
+            freed += size
+        if man["runs"]:
+            _write_json(mpath, man)
             continue
-        size = size_of([bdir])
         try:
-            shutil.rmtree(bdir)
+            os.remove(mpath)
+            os.rmdir(bdir)
         except OSError as e:
             failed.append((os.path.basename(bdir), getattr(e, "filename", None) or str(e)))
-            continue
-        freed += size
-        runs += len(man["runs"])
     return runs, freed, kept, failed
 
 
@@ -727,7 +727,6 @@ def act_on_selection(args, selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN)
         if not in_plan:
             print("Nothing approved is still selected; nothing moved.")
             return 1
-        reconcile_trash()
         moved, refused, partial = move_to_trash(in_plan, now_ms, window_min)
         invalidate_cache()
         if args.json:
@@ -742,7 +741,8 @@ def act_on_selection(args, selected, now_ms, window_min=DEFAULT_LIVE_WINDOW_MIN)
             for d, r in refused:
                 print("  %s  %s" % (d["sessionId"], r))
         if partial:
-            print("Moved, but some files stayed behind (%d); they are listed in the manifest:" % len(partial))
+            print("Moved, but some files stayed behind (%d). They are not moved later; --empty-trash "
+                  "reports them until they are gone:" % len(partial))
             for d, f in partial:
                 print("  %s  %s" % (d["sessionId"], "; ".join(x["path"] for x in f)))
         code = 0 if moved and not partial else 1
@@ -1007,10 +1007,14 @@ def trash_command(args):
         runs, freed, kept, failed = empty_trash(cfg)
         print("Emptied the trash: %d run%s older than %d days deleted for good, %s freed."
               % (runs, "" if runs == 1 else "s", trash_days(cfg), mb(freed)))
-        for name in kept:
-            print("Kept %s: some of its files have not moved into the trash yet (see --list-trash)." % name)
+        for sid, paths in kept:
+            print("Kept %s: these files of it never reached the trash and are still in place. "
+                  "Delete them by hand if you want the space; the trash forgets the run once they are gone:"
+                  % sid)
+            for path in paths:
+                print("  " + path)
         for name, path in failed:
-            print("Could not delete %s (first failure: %s)." % (name, path))
+            print("Could not delete %s (at %s); it stays listed and is tried again next time." % (name, path))
         return 1 if failed else 0
     rows = trash_summary(cfg)
     if not rows:

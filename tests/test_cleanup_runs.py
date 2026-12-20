@@ -687,13 +687,20 @@ class TrashTests(Sandbox):
         code, p = self.plan(*(self.PLAN + ("--include-unverifiable",)))
         self.assertEqual(p["selected"]["batches"], [])
 
-    def test_partial_move_is_finished_later_and_its_batch_kept_until_then(self):
+    def age_batch(self, batch, days=30):
+        mpath = os.path.join(self.trash_root(), batch, "manifest.json")
+        man = json.load(open(mpath))
+        man["trashed_at"] -= days * DAY
+        json.dump(man, open(mpath, "w"))
+
+    def test_partial_move_is_kept_and_reported_never_finished_later(self):
+        a = self.archived(age_days=41)
         b = self.archived(age_days=40)
         import shutil
         orig = shutil.move
 
         def flaky(src, dest):
-            if src.endswith(".jsonl"):
+            if src.endswith("cli-0002.jsonl"):
                 raise OSError("busy")
             return orig(src, dest)
         shutil.move = flaky
@@ -702,30 +709,22 @@ class TrashTests(Sandbox):
         finally:
             shutil.move = orig
         [batch] = self.trash_dirs()
-        mpath = os.path.join(self.trash_root(), batch, "manifest.json")
-        man = json.load(open(mpath))
-        man["trashed_at"] -= 30 * DAY
-        json.dump(man, open(mpath, "w"))
-        shutil.move = lambda src, dest: (_ for _ in ()).throw(OSError("still busy")) \
-            if src.endswith(".jsonl") else orig(src, dest)
-        try:
-            code, out = self.text("--empty-trash")
-        finally:
-            shutil.move = orig
-        self.assertIn("Kept " + batch, out)
-        self.assertTrue(os.path.exists(self.transcript(1)))
-        code, out = self.text("--empty-trash")  # the file is free now: moved, then deleted
+        self.age_batch(batch)
+        code, out = self.text("--empty-trash")
+        self.assertIn("Kept " + b, out)
+        self.assertIn(self.transcript(2), out)
+        self.assertTrue(os.path.exists(self.transcript(2)))  # never moved after the fact
+        self.assertEqual([r["sessionId"] for r in self.manifest(batch)["runs"]], [b])  # a purged
+        self.assertFalse(os.path.isdir(os.path.join(self.trash_root(), batch, a)))
+        os.remove(self.transcript(2))  # the user deletes the leftover by hand
+        code, out = self.text("--empty-trash")
         self.assertEqual(self.trash_dirs(), [])
-        self.assertFalse(os.path.exists(self.transcript(1)))
 
-    def test_failed_purge_is_reported(self):
-        self.archived(age_days=40)
+    def test_failed_purge_keeps_the_run_listed(self):
+        b = self.archived(age_days=40)
         self.trash(*self.PLAN)
         [batch] = self.trash_dirs()
-        mpath = os.path.join(self.trash_root(), batch, "manifest.json")
-        man = json.load(open(mpath))
-        man["trashed_at"] -= 30 * DAY
-        json.dump(man, open(mpath, "w"))
+        self.age_batch(batch)
         import shutil
         orig = shutil.rmtree
         shutil.rmtree = lambda path, *a, **k: (_ for _ in ()).throw(OSError(13, "denied", path))
@@ -735,7 +734,11 @@ class TrashTests(Sandbox):
             shutil.rmtree = orig
         self.assertEqual(code, 1)
         self.assertIn("0 runs older than", out)
-        self.assertIn("Could not delete " + batch, out)
+        self.assertIn("Could not delete " + b, out)
+        code, out = self.text("--list-trash")
+        self.assertIn(b, out)  # still listed, not orphaned
+        self.text("--empty-trash")
+        self.assertEqual(self.trash_dirs(), [])
 
     def test_to_archive_skips_runs_trash_would_refuse(self):
         a = self.run_(age_days=40)

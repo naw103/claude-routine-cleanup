@@ -269,5 +269,299 @@ class SafetyTests(Sandbox):
         self.assertIn("AUTONOMOUS", out)
 
 
+class PolicyTests(Sandbox):
+    def cfg(self):
+        with open(os.path.join(self.claude, "routine-cleanup.json")) as fh:
+            return json.load(fh)
+
+    def test_save_and_forget_policy(self):
+        self.run_()
+        code, out = self.text("--routine", "nightly", "--keep", "3", "--save-policy")
+        self.assertIn("Saved: nightly, keeping newest 3", out)
+        self.assertEqual(self.cfg()["routines"], {"nightly": {"keep": 3}})
+        self.text("--routine", "nightly", "--forget-policy")
+        self.assertEqual(self.cfg()["routines"], {})
+
+    def test_save_policy_keeps_other_settings_and_refuses_unknown(self):
+        with open(os.path.join(self.claude, "routine-cleanup.json"), "w") as fh:
+            json.dump({"include_unverifiable": True}, fh)
+        self.run_()
+        code, out = self.text("--routine", "nightl", "--keep", "3", "--save-policy")
+        self.assertEqual(code, 2)
+        self.assertNotIn("routines", self.cfg())
+        self.text("--routine", "nightly", "--keep", "3", "--save-policy")
+        self.assertTrue(self.cfg()["include_unverifiable"])
+
+    def test_save_policy_needs_keep(self):
+        self.run_()
+        code, _ = self.text("--routine", "nightly", "--save-policy")
+        self.assertEqual(code, 2)
+
+    def test_all_packs_routines_into_shared_batches(self):
+        for task, n in (("a", 30), ("b", 30), ("c", 15)):
+            for i in range(n):
+                self.run_(task=task, age_days=100 - i)
+        self.run_(task="b", messages=[user("hi")], age_days=1)  # engaged, protected
+        for task, keep in (("a", 0), ("b", 0), ("c", 5)):
+            self.text("--routine", task, "--keep", str(keep), "--save-policy")
+        code, p = self.plan("--all")
+        self.assertEqual(code, 0)
+        self.assertEqual(p["selected"]["count"], 70)
+        # One routine at a time would need 2 + 2 + 1 cards; packed it is 3.
+        self.assertEqual([len(b) for b in p["selected"]["batches"]], [25, 25, 20])
+        b = next(r for r in p["routines"] if r["scheduledTaskId"] == "b")
+        self.assertEqual(b["protected"], {"engaged": 1, "unverifiable": 0})
+
+    def test_all_reports_missing_and_needs_policies(self):
+        code, out = self.text("--all")
+        self.assertEqual(code, 2)
+        self.assertIn("--save-policy", out)
+        self.run_()
+        self.text("--routine", "nightly", "--keep", "0", "--save-policy")
+        cfg = self.cfg()
+        cfg["routines"]["gone-routine"] = {"keep": 2}
+        with open(os.path.join(self.claude, "routine-cleanup.json"), "w") as fh:
+            json.dump(cfg, fh)
+        code, p = self.plan("--all")
+        self.assertEqual(p["missingRoutines"], ["gone-routine"])
+
+    def test_all_rejects_single_routine_flags(self):
+        code, _ = self.text("--all", "--routine", "nightly")
+        self.assertEqual(code, 2)
+
+
+class HookTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.spawned = 0
+        self._spawn = cr.spawn_refresh
+        cr.spawn_refresh = lambda: setattr(self, "spawned", self.spawned + 1)
+
+    def tearDown(self):
+        cr.spawn_refresh = self._spawn
+        super().tearDown()
+
+    def hook(self, prompt="hello"):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cr.hook(json.dumps({"prompt": prompt}))
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def backlog(self, n=30):
+        for i in range(n):
+            self.run_(age_days=100 - i)
+        self.text("--routine", "nightly", "--keep", "0", "--save-policy")
+
+    def test_silent_without_policies(self):
+        for i in range(30):
+            self.run_(age_days=100 - i)
+        self.assertEqual(self.hook(), "")
+        self.assertEqual(self.spawned, 0)
+
+    def test_stale_cache_refreshes_in_background_then_reminds_once(self):
+        self.backlog()
+        self.assertEqual(self.hook(), "")
+        self.assertEqual(self.spawned, 1)
+        self.assertEqual(self.hook(), "")
+        self.assertEqual(self.spawned, 1)  # no second refresh while one is running
+        self.text("--all", "--refresh-cache")  # what the background refresh runs
+        out = self.hook()
+        self.assertIn("30 old routine runs", out)
+        self.assertIn("2 approval cards", out)
+        self.assertEqual(self.hook(), "")  # at most once a day
+
+    def test_no_reminder_below_one_card_or_in_routine_runs(self):
+        self.backlog(10)
+        self.text("--all", "--refresh-cache")
+        self.assertEqual(self.hook(), "")
+        for i in range(20):
+            self.run_(age_days=50 - i)
+        self.text("--all", "--refresh-cache")
+        self.assertEqual(self.hook(KICKOFF), "")
+        self.assertIn("reminder", self.hook())
+
+    def test_remind_false_and_bad_stdin(self):
+        self.backlog()
+        self.text("--all", "--refresh-cache")
+        cfg = json.load(open(os.path.join(self.claude, "routine-cleanup.json")))
+        cfg["remind"] = False
+        json.dump(cfg, open(os.path.join(self.claude, "routine-cleanup.json"), "w"))
+        self.assertEqual(self.hook(), "")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cr.hook("not json"), 0)
+
+
+class AgeTests(Sandbox):
+    def ids(self, *argv):
+        code, p = self.plan(*argv)
+        return code, [i for b in p["selected"]["batches"] for i in b] if isinstance(p, dict) else p
+
+    def test_keep_days(self):
+        old = [self.run_(age_days=d) for d in (90, 60, 45)]
+        recent = [self.run_(age_days=d) for d in (20, 5)]
+        code, ids = self.ids("--routine", "nightly", "--keep-days", "30")
+        self.assertEqual(ids, old)
+        self.assertTrue(set(recent).isdisjoint(ids))
+
+    def test_recent_activity_counts_as_recent(self):
+        a = self.run_(age_days=60, lastActivityAt=NOW - 2 * DAY)
+        b = self.run_(age_days=60)
+        code, ids = self.ids("--routine", "nightly", "--keep-days", "30")
+        self.assertEqual(ids, [b])
+
+    def test_keep_is_a_floor_for_keep_days(self):
+        runs = [self.run_(age_days=d) for d in (90, 80, 70, 60)]
+        code, ids = self.ids("--routine", "nightly", "--keep-days", "30", "--keep", "2")
+        self.assertEqual(ids, runs[:2])
+        _, p = self.plan("--routine", "nightly", "--keep-days", "30", "--keep", "2")
+        self.assertEqual(p["mode"], "keeping newest 2 and last 30 days")
+
+    def test_older_than_date(self):
+        import datetime
+        cutoff = (datetime.datetime.now() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+        old = self.run_(age_days=60)
+        self.run_(age_days=5)
+        code, ids = self.ids("--routine", "nightly", "--older-than", cutoff)
+        self.assertEqual(ids, [old])
+
+    def test_bad_combinations(self):
+        a = self.run_(age_days=60)
+        for argv in (("--keep-days", "3", "--older-than", "2026-01-01"),
+                     ("--session", a, "--keep-days", "3"),
+                     ("--older-than", "31/12/2026"),
+                     ("--keep-days", "-1"),
+                     ("--older-than", "2026-01-01", "--save-policy")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    code = cr.main(["--routine", "nightly"] + list(argv))
+                except SystemExit as e:  # argparse refuses mutually exclusive flags
+                    code = e.code
+            self.assertEqual(code, 2, argv)
+
+    def test_saved_day_policy_in_sweep(self):
+        old = self.run_(task="a", age_days=60)
+        self.run_(task="a", age_days=5)
+        self.text("--routine", "a", "--keep-days", "30", "--save-policy")
+        with open(os.path.join(self.claude, "routine-cleanup.json")) as fh:
+            self.assertEqual(json.load(fh)["routines"], {"a": {"keep_days": 30}})
+        code, p = self.plan("--all")
+        self.assertEqual(p["selected"]["batches"], [[old]])
+        self.assertEqual(p["routines"][0]["keepDays"], 30)
+        self.assertIsNone(p["routines"][0]["keep"])
+
+
+class TrashTests(Sandbox):
+    def archived(self, **kw):
+        return self.run_(isArchived=True, **kw)
+
+    def record_path(self, local):
+        return os.path.join(self.sessions, local + ".json")
+
+    def transcript(self, n):
+        return os.path.join(self.projects, "cli-%04d.jsonl" % n)
+
+    def trash_dirs(self):
+        root = os.path.join(self.claude, "routine-cleanup-trash")
+        return sorted(os.listdir(root)) if os.path.isdir(root) else []
+
+    def test_to_archive_lists_unarchived(self):
+        a = self.run_(age_days=50)
+        b = self.archived(age_days=40)
+        code, out = self.text("--routine", "nightly", "--keep", "0", "--to-archive")
+        self.assertIn(a, out)
+        self.assertNotIn(b, out)
+
+    def test_trash_moves_only_archived_runs(self):
+        a = self.run_(age_days=50)
+        b = self.archived(age_days=40)
+        code, out = self.text("--routine", "nightly", "--keep", "0", "--trash")
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(self.record_path(a)))
+        self.assertFalse(os.path.exists(self.record_path(b)))
+        self.assertFalse(os.path.exists(self.transcript(2)))
+        self.assertIn("Not moved, not archived yet (1)", out)
+        self.assertIn("quit the Claude app", out)
+        [batch] = self.trash_dirs()
+        man = json.load(open(os.path.join(self.claude, "routine-cleanup-trash", batch, "manifest.json")))
+        self.assertEqual([r["sessionId"] for r in man["runs"]], [b])
+
+    def test_returned_run_is_selected_again_even_when_unverifiable_is_protected(self):
+        b = self.archived(age_days=40)
+        rec = json.load(open(self.record_path(b)))
+        self.text("--routine", "nightly", "--keep", "0", "--trash")
+        # The app writes the record back (someone opened the run before restarting).
+        rec["transcriptUnavailable"] = True
+        json.dump(rec, open(self.record_path(b), "w"))
+        code, p = self.plan("--routine", "nightly", "--keep", "0", "--exclude-unverifiable")
+        self.assertEqual(p["selected"]["batches"], [[b]])
+        code, out = self.text("--routine", "nightly", "--keep", "0", "--trash")
+        self.assertFalse(os.path.exists(self.record_path(b)))
+        self.assertEqual(len(self.trash_dirs()), 2)
+
+    def test_restore_puts_files_back_and_original_record_wins(self):
+        b = self.archived(age_days=40)
+        original = open(self.record_path(b)).read()
+        self.text("--routine", "nightly", "--keep", "0", "--trash")
+        with open(self.record_path(b), "w") as fh:
+            fh.write('{"sessionId": "%s", "transcriptUnavailable": true}' % b)
+        code, out = self.text("--restore", b[:8] + b[8:])
+        self.assertEqual(code, 0)
+        self.assertEqual(open(self.record_path(b)).read(), original)
+        self.assertTrue(os.path.exists(self.transcript(1)))
+        self.assertEqual(self.trash_dirs(), [])
+
+    def test_empty_trash_after_configured_days(self):
+        self.archived(age_days=40)
+        self.text("--routine", "nightly", "--keep", "0", "--trash")
+        [batch] = self.trash_dirs()
+        mpath = os.path.join(self.claude, "routine-cleanup-trash", batch, "manifest.json")
+        man = json.load(open(mpath))
+        man["trashed_at"] -= 5 * DAY
+        json.dump(man, open(mpath, "w"))
+        self.text("--empty-trash")
+        self.assertEqual(self.trash_dirs(), [batch])  # 5 days old, default 14
+        with open(os.path.join(self.claude, "routine-cleanup.json"), "w") as fh:
+            json.dump({"trash_days": 3}, fh)
+        code, out = self.text("--empty-trash")
+        self.assertIn("1 run older than 3 days", out)
+        self.assertEqual(self.trash_dirs(), [])
+
+    def test_list_trash_and_needs_a_plan(self):
+        code, out = self.text("--list-trash")
+        self.assertIn("empty", out)
+        code, _ = self.text("--trash")
+        self.assertEqual(code, 2)
+        self.archived(age_days=40)
+        self.text("--routine", "nightly", "--keep", "0", "--trash")
+        code, out = self.text("--list-trash")
+        self.assertIn("1 runs", out)
+
+    def test_trash_with_saved_policies(self):
+        b = self.archived(task="a", age_days=40)
+        self.text("--routine", "a", "--keep", "0", "--save-policy")
+        code, out = self.text("--all", "--trash")
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(self.record_path(b)))
+
+
+class RemindIntervalTests(HookTests):
+    def test_remind_every_hours(self):
+        self.backlog()
+        self.text("--all", "--refresh-cache")
+        self.assertIn("reminder", self.hook())
+        cache_p = os.path.join(self.claude, "routine-cleanup-cache.json")
+        cache = json.load(open(cache_p))
+        cache["nudged_at"] -= 3 * 3600 * 1000
+        json.dump(cache, open(cache_p, "w"))
+        self.assertEqual(self.hook(), "")  # default: once a day
+        cfg = json.load(open(os.path.join(self.claude, "routine-cleanup.json")))
+        cfg["remind_every_hours"] = 2
+        json.dump(cfg, open(os.path.join(self.claude, "routine-cleanup.json"), "w"))
+        self.assertIn("reminder", self.hook())
+
+
 if __name__ == "__main__":
     unittest.main()

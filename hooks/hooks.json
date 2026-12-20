@@ -1,0 +1,16 @@
+{
+  "description": "Daily reminder when routine runs pile up past the keep limits you saved. Does nothing until you save one with --save-policy.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "c=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"; grep -qs '\"routines\"' \"$c/routine-cleanup.json\" && [ -z \"$(find \"$c/routine-cleanup-hook.stamp\" -mmin -60 2>/dev/null)\" ] && python3 \"${CLAUDE_PLUGIN_ROOT}/skills/routine-cleanup/cleanup_runs.py\" --hook; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
